@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from sklearn.model_selection import GroupShuffleSplit
 from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
+from models import MODEL_NAMES, build_model
 
 
 def seed_everything(seed: int) -> None:
@@ -134,51 +135,6 @@ class LGGMriDataset(Dataset):
         return image.float(), mask.float()
 
 
-class ConvBlock(nn.Module):
-    def __init__(self, in_ch, out_ch):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True),
-            nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True),
-        )
-
-    def forward(self, x):
-        return self.block(x)
-
-
-class UNet(nn.Module):
-    def __init__(self, in_channels=1, out_channels=1, base=32):
-        super().__init__()
-        self.enc1 = ConvBlock(in_channels, base)
-        self.enc2 = ConvBlock(base, base * 2)
-        self.enc3 = ConvBlock(base * 2, base * 4)
-        self.enc4 = ConvBlock(base * 4, base * 8)
-        self.pool = nn.MaxPool2d(2)
-        self.bottleneck = ConvBlock(base * 8, base * 16)
-        self.up4 = nn.ConvTranspose2d(base * 16, base * 8, 2, 2)
-        self.dec4 = ConvBlock(base * 16, base * 8)
-        self.up3 = nn.ConvTranspose2d(base * 8, base * 4, 2, 2)
-        self.dec3 = ConvBlock(base * 8, base * 4)
-        self.up2 = nn.ConvTranspose2d(base * 4, base * 2, 2, 2)
-        self.dec2 = ConvBlock(base * 4, base * 2)
-        self.up1 = nn.ConvTranspose2d(base * 2, base, 2, 2)
-        self.dec1 = ConvBlock(base * 2, base)
-        self.head = nn.Conv2d(base, out_channels, 1)
-
-    def forward(self, x):
-        e1 = self.enc1(x)
-        e2 = self.enc2(self.pool(e1))
-        e3 = self.enc3(self.pool(e2))
-        e4 = self.enc4(self.pool(e3))
-        b = self.bottleneck(self.pool(e4))
-        d4 = self.dec4(torch.cat([self.up4(b), e4], dim=1))
-        d3 = self.dec3(torch.cat([self.up3(d4), e3], dim=1))
-        d2 = self.dec2(torch.cat([self.up2(d3), e2], dim=1))
-        d1 = self.dec1(torch.cat([self.up1(d2), e1], dim=1))
-        return self.head(d1)
-
 
 def dice_loss(logits, targets, eps=1e-6):
     probs = torch.sigmoid(logits)
@@ -273,6 +229,8 @@ def save_predictions(model, loader, device, out_path, count=6):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True, help="Directory containing patient folders")
+    parser.add_argument("--model", choices=MODEL_NAMES, default="unet")
+    parser.add_argument("--encoder", default="resnet34")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/lgg_unet"))
     parser.add_argument("--image-size", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -301,7 +259,7 @@ def main():
                             shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
     test_loader = DataLoader(LGGMriDataset(test_pairs, args.image_size), batch_size=args.batch_size,
                              shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
-    model = UNet(base=args.base_channels).to(device)
+    model = build_model(args.model, encoder=args.encoder).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=3)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
@@ -324,7 +282,7 @@ def main():
         if val_stats["dice"] > best_dice:
             best_dice, bad_epochs = val_stats["dice"], 0
             torch.save({"model_state_dict": model.state_dict(), "image_size": args.image_size,
-                        "base_channels": args.base_channels, "seed": args.seed,
+                        "base_channels": args.base_channels, "seed": args.seed,\n                        "model_name": args.model, "encoder": args.encoder,
                         "best_val_dice": best_dice}, checkpoint)
         else:
             bad_epochs += 1
@@ -342,7 +300,7 @@ def main():
               "n_pairs": len(pairs), "n_patients": len(set(p[2] for p in pairs)),
               "split_patient_counts": {k: len(set(p[2] for p in v)) for k, v in
                                        (("train", train_pairs), ("validation", val_pairs), ("test", test_pairs))},
-              "seed": args.seed, "image_size": args.image_size}
+              "seed": args.seed, "image_size": args.image_size,\n              "model_name": args.model, "encoder": args.encoder}
     (args.output_dir / "test_metrics.json").write_text(json.dumps(report, indent=2))
     save_predictions(model, test_loader, device, args.output_dir / "test_predictions.png")
     print("Test metrics:", json.dumps(test_stats, indent=2))
