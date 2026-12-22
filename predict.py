@@ -10,7 +10,8 @@ import tifffile
 import torch
 import torch.nn.functional as F
 
-from train import UNet, read_image
+from train import read_image
+from models import build_model
 
 
 def main():
@@ -23,7 +24,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     state = torch.load(args.checkpoint, map_location=device, weights_only=False)
     size = int(state["image_size"])
-    model = UNet(base=int(state.get("base_channels", 32))).to(device)
+    model = build_model(state.get("model_name", "unet"), encoder=state.get("encoder", "resnet34")).to(device)
     model.load_state_dict(state["model_state_dict"])
     model.eval()
     image = read_image(str(args.image))
